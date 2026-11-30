@@ -9,6 +9,7 @@ Dictate into a text field using local speech recognition. Nimva is a small Windo
 - **Press F8** to start and stop recording, or choose **hold F8** to speak.
 - **Transcribe locally** after the one-time model download.
 - **Paste into your active app** automatically, with a compact floating indicator.
+- **Meet the capybara**: an optional companion that changes pose with the app's status.
 
 ## Getting started
 
@@ -19,7 +20,7 @@ You need Windows, a microphone and [64-bit Python 3.11](https://www.python.org/d
 3. Run **`Start.bat`**. Wait for the floating bar to say **Ready**.
 4. Click a text field, press **F8**, speak, then press **F8** again. The text will be transcribed and pasted.
 
-Right-click the app icon in the system tray to switch to **hold F8** mode or quit.
+Right-click the app icon in the system tray to switch recording modes, choose **Companion**, or quit. Choose **None** to hide the companion.
 
 ### Desktop shortcut
 

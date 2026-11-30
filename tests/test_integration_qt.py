@@ -31,6 +31,7 @@ class FlowTest(unittest.TestCase):
     def setUp(self):
         # Qt, threads, clipboard, and app controller are real. Native hardware,
         # hotkey hook, and Windows injection are controlled test doubles.
+        self.qapp.clipboard().clear()
         self.sd = types.ModuleType('sounddevice')
         self.sd.PortAudioError = RuntimeError
         self.sd.check_input_settings = lambda **kwargs: None
@@ -128,6 +129,43 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.window.mode, 'toggle')
         self.assertEqual(self.window.settings.value('mode'), 'toggle')
         self.window.settings.remove('mode')
+
+    def test_companion_selection_and_hidden_size(self):
+        actions = {action.data(): action for action in self.window.companion_group.actions()}
+        self.window.change_companion(actions['capybara'])
+        self.assertEqual(self.window.settings.value('companion'), 'capybara')
+        self.assertEqual(self.window.companion.choice, 'capybara')
+        self.assertTrue(self.window.companion.timer.isActive())
+        self.assertFalse(self.window.companion.sheet.isNull())
+        self.window.change_companion(actions['none'])
+        self.assertEqual(self.window.width(), 224)
+        self.assertFalse(self.window.companion.timer.isActive())
+        self.window.change_companion(actions['capybara'])
+        self.assertEqual(self.window.width(), 296)
+        self.assertTrue(self.window.companion.timer.isActive())
+        self.window.settings.remove('companion')
+
+    def test_capybara_changes_pose_with_state(self):
+        companion=self.window.companion
+        self.assertEqual(len(companion.sprites),4)
+        self.assertTrue(all(not frame.isNull() for frame in companion.sprites))
+        companion.set_state('listening')
+        self.assertEqual(companion.animation_frame(),1)
+        for _ in range(10): companion.tick()
+        self.assertEqual(companion.animation_frame(),2)
+        companion.set_state('transcribing')
+        self.assertEqual(companion.animation_frame(),3)
+        companion.set_state('ready')
+        self.assertEqual(companion.animation_frame(),0)
+
+    def test_companion_reflects_recording_and_transcription_states(self):
+        self.hotkey_press(); self.pump_until(lambda:self.window.recording)
+        self.assertEqual(self.window.companion.state, 'listening')
+        self.window.show_status('Transcribing…')
+        self.assertEqual(self.window.companion.state, 'transcribing')
+        self.hotkey_release(); self.pump_until(lambda:bool(self.injected))
+        self.window.show_status(self.window.ready_text())
+        self.assertEqual(self.window.companion.state, 'ready')
 
     def test_switch_mode_during_recording_is_rejected(self):
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)

@@ -1,4 +1,4 @@
-import os, sys, threading, time, ctypes
+import os, sys, threading, time, ctypes, math
 from pathlib import Path
 import numpy as np
 import sounddevice as sd
@@ -7,7 +7,7 @@ import windows_input
 from pynput import keyboard
 from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSettings, QRectF
 from PySide6.QtWidgets import QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QFrame, QSizePolicy, QSystemTrayIcon, QMenu
-from PySide6.QtGui import QActionGroup, QIcon, QPainter, QColor, QPen
+from PySide6.QtGui import QActionGroup, QIcon, QPainter, QColor, QPen, QPixmap
 
 ROOT = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'TenerifeWindows'
 MODEL = ROOT / 'sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8'
@@ -42,6 +42,49 @@ class StateMark(QWidget):
             painter.setBrush(Qt.NoBrush); painter.setPen(QPen(QColor('#e8e1d8'),2,Qt.SolidLine,Qt.RoundCap))
             painter.drawArc(QRectF(3,3,10,10),self.angle*16,240*16)
 
+class CompanionWidget(QWidget):
+    """Decorative animation reflects app state, not live microphone volume."""
+    CHOICES=('capybara', 'none')
+    def __init__(self, parent, choice='capybara'):
+        super().__init__(parent); self.setFixedSize(70,74)
+        self.sheet=QPixmap(str(Path(__file__).resolve().parent / 'assets' / 'companions.png'))
+        frame_width=self.sheet.width()//4
+        self.sprites=[self.sheet.copy(frame_width*index,0,frame_width,self.sheet.height()) for index in range(4)] if frame_width else []
+        self.choice='none'; self.state='ready'; self.phase=0
+        self.timer=QTimer(self); self.timer.setInterval(80); self.timer.timeout.connect(self.tick)
+        self.set_choice(choice)
+    def tick(self):
+        self.phase += 1; self.update()
+    def set_choice(self,choice):
+        self.choice=choice if choice in self.CHOICES else 'capybara'
+        visible=self.choice!='none' and not self.sheet.isNull()
+        self.setVisible(visible)
+        if visible: self.timer.start()
+        else: self.timer.stop()
+        self.update()
+    def set_state(self,state):
+        state=state if state in ('ready','listening','transcribing') else 'ready'
+        if state!=self.state: self.state=state; self.phase=0
+        self.update()
+    def animation_frame(self):
+        sequences={'ready':(0,0,3,0), 'listening':(1,2,1,2), 'transcribing':(3,3,0,3)}
+        ticks={'ready':24, 'listening':10, 'transcribing':17}
+        return sequences[self.state][(self.phase//ticks[self.state])%4]
+    def paintEvent(self,event):
+        if self.choice=='none' or self.sheet.isNull(): return
+        painter=QPainter(self); painter.setRenderHint(QPainter.Antialiasing); painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        t=self.phase*0.08
+        if self.state=='listening': bob=3.2*abs(math.sin(t*4.2)); tilt=3.5*math.sin(t*4.2)
+        elif self.state=='transcribing': bob=0.8*math.sin(t*2); tilt=4.0*math.sin(t*2)
+        else: bob=0.8*math.sin(t*1.6); tilt=0.8*math.sin(t*1.6)
+        sprite=self.sprites[self.animation_frame()]
+        painter.translate(35,70-bob); painter.rotate(tilt)
+        painter.drawPixmap(QRectF(-25.5,-68,51,68),sprite,QRectF(sprite.rect()))
+        painter.resetTransform()
+        if self.state=='transcribing':
+            painter.setPen(Qt.NoPen); painter.setBrush(QColor('#e8e1d8'))
+            for x,y,size in [(57,16,3),(62,11,4),(65,5,5)]: painter.drawEllipse(QRectF(x,y,size,size))
+
 class Events(QObject):
     status = Signal(str)
     paste = Signal(str, object)
@@ -68,10 +111,14 @@ class App(QWidget):
         self.key_hint=QLabel('F8'); self.key_hint.setAlignment(Qt.AlignCenter)
         self.key_hint.setFixedSize(28,24); self.key_hint.setStyleSheet('background:#353535;color:#f2eade;border:0;border-radius:7px;font: 600 11px Segoe UI;')
         self.state_mark=StateMark(); self.state_mark.set_state('ready')
-        outer=QVBoxLayout(self); outer.setContentsMargins(0,0,0,0); outer.addWidget(self.pill)
+        self.pill.setFixedSize(224,42)
+        self.companion=CompanionWidget(self,self.settings.value('companion','capybara'))
+        outer=QHBoxLayout(self); outer.setContentsMargins(0,0,0,0); outer.setSpacing(2)
+        outer.addWidget(self.companion,0,Qt.AlignBottom); outer.addWidget(self.pill,0,Qt.AlignBottom)
         layout=QHBoxLayout(self.pill); layout.setContentsMargins(15,0,14,0); layout.setSpacing(10)
         layout.addWidget(self.waveform); layout.addWidget(self.label,1); layout.addWidget(self.key_hint); layout.addWidget(self.state_mark)
-        self.setFixedSize(224,42); area=QApplication.primaryScreen().availableGeometry(); self.move(area.center().x()-112,area.top()+12)
+        width,height=(224,42) if self.companion.choice=='none' else (296,74)
+        self.setFixedSize(width,height); area=QApplication.primaryScreen().availableGeometry(); self.move(area.center().x()-width//2,area.top()+12)
         self.tray=QSystemTrayIcon(QIcon(str(Path(__file__).resolve().parent / 'nimva.ico')),self)
         self.tray.setToolTip('Nimva — F8 voice dictation')
         menu=QMenu()
@@ -84,6 +131,11 @@ class App(QWidget):
             action=menu.addAction(label); action.setCheckable(True); action.setData(mode)
             action.setChecked(mode==self.mode); self.mode_group.addAction(action); self.mode_actions[mode]=action
         self.mode_group.triggered.connect(self.change_mode)
+        petmenu=menu.addMenu('Companion'); self.companion_group=QActionGroup(self); self.companion_group.setExclusive(True)
+        for choice,label in [('capybara','Capybara'),('none','None')]:
+            action=petmenu.addAction(label); action.setCheckable(True); action.setData(choice)
+            action.setChecked(choice==self.companion.choice); self.companion_group.addAction(action)
+        self.companion_group.triggered.connect(self.change_companion)
         menu.addSeparator(); menu.addAction('Show indicator',self.show); menu.addAction('Quit',self.quit_app)
         self.tray.setContextMenu(menu); self.tray.show()
         self.listener=keyboard.Listener(on_press=self.on_press,on_release=self.on_release); self.listener.start()
@@ -125,6 +177,13 @@ class App(QWidget):
         self.mode=action.data()
         self.settings.setValue('mode',self.mode)
         self.show_status(self.ready_text())
+    def change_companion(self,action):
+        center=self.x()+self.width()//2
+        self.companion.set_choice(action.data())
+        width,height=(224,42) if self.companion.choice=='none' else (296,74)
+        self.setFixedSize(width,height); self.move(center-width//2,self.y())
+        self.settings.setValue('companion',self.companion.choice)
+    
     def begin(self):
         if self.busy or self.recording: return
         stream = None
@@ -213,6 +272,7 @@ class App(QWidget):
         self.label.setToolTip(s)
         self.key_hint.setVisible(state=='ready')
         self.state_mark.set_state(state)
+        self.companion.set_state(state)
     def show_error(self,s):
         self.tray.showMessage('Nimva',s,QSystemTrayIcon.Warning,10000)
         if sys.stderr is not None:
