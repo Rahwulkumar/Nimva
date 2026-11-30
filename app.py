@@ -1,0 +1,228 @@
+import os, sys, threading, time, ctypes
+from pathlib import Path
+import numpy as np
+import sounddevice as sd
+import sherpa_onnx
+import windows_input
+from pynput import keyboard
+from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSettings, QRectF
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QFrame, QSizePolicy, QSystemTrayIcon, QMenu
+from PySide6.QtGui import QActionGroup, QIcon, QPainter, QColor, QPen
+
+ROOT = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'TenerifeWindows'
+MODEL = ROOT / 'sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8'
+RATE = 16000
+
+class Waveform(QWidget):
+    """A decorative mark; it does not represent microphone volume."""
+    def __init__(self):
+        super().__init__(); self.setFixedSize(27, 24)
+    def paintEvent(self, event):
+        painter=QPainter(self); painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen); painter.setBrush(QColor('#eee5d8'))
+        for x,h in [(1,5),(6,12),(11,19),(16,12),(21,5)]:
+            painter.drawRoundedRect(QRectF(x, (24-h)/2, 3, h), 1.5, 1.5)
+
+class StateMark(QWidget):
+    def __init__(self):
+        super().__init__(); self.setFixedSize(16,16); self.state='ready'; self.angle=0
+        self.timer=QTimer(self); self.timer.timeout.connect(self.tick)
+    def tick(self):
+        self.angle=(self.angle+30)%360; self.update()
+    def set_state(self,state):
+        self.state=state
+        if state=='transcribing': self.timer.start(80)
+        else: self.timer.stop()
+        self.setVisible(state in ('listening','transcribing')); self.update()
+    def paintEvent(self,event):
+        painter=QPainter(self); painter.setRenderHint(QPainter.Antialiasing)
+        if self.state=='listening':
+            painter.setPen(Qt.NoPen); painter.setBrush(QColor('#ef8175')); painter.drawEllipse(QRectF(4,4,8,8))
+        elif self.state=='transcribing':
+            painter.setBrush(Qt.NoBrush); painter.setPen(QPen(QColor('#e8e1d8'),2,Qt.SolidLine,Qt.RoundCap))
+            painter.drawArc(QRectF(3,3,10,10),self.angle*16,240*16)
+
+class Events(QObject):
+    status = Signal(str)
+    paste = Signal(str, object)
+    error = Signal(str)
+    start = Signal()
+    stop = Signal()
+
+class App(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.events=Events(); self.events.status.connect(self.show_status); self.events.paste.connect(self.paste_text)
+        self.events.error.connect(self.show_error); self.events.start.connect(self.hotkey_pressed); self.events.stop.connect(self.hotkey_released)
+        self.lock=threading.Lock(); self.pressed=False; self.recording=False; self.busy=True; self.frames=[]; self.model=None
+        self.settings=QSettings('Nimva', 'Voice')
+        self.mode=self.settings.value('mode', 'toggle')
+        if self.mode not in ('toggle', 'hold'): self.mode='toggle'
+        self.setWindowTitle('Nimva')
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating); self.setAttribute(Qt.WA_TranslucentBackground)
+        self.pill=QFrame(self); self.pill.setObjectName('dictationPill')
+        self.pill.setStyleSheet("""QFrame#dictationPill { background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #292929,stop:0.5 #191919,stop:1 #202020); border:1px solid #393939; border-radius:21px; }""")
+        self.waveform=Waveform()
+        self.label=QLabel('Starting…'); self.label.setMinimumWidth(0); self.label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred); self.label.setStyleSheet('color:#f2eade;background:transparent;border:none;font: 600 13px Segoe UI;')
+        self.key_hint=QLabel('F8'); self.key_hint.setAlignment(Qt.AlignCenter)
+        self.key_hint.setFixedSize(28,24); self.key_hint.setStyleSheet('background:#353535;color:#f2eade;border:0;border-radius:7px;font: 600 11px Segoe UI;')
+        self.state_mark=StateMark(); self.state_mark.set_state('ready')
+        outer=QVBoxLayout(self); outer.setContentsMargins(0,0,0,0); outer.addWidget(self.pill)
+        layout=QHBoxLayout(self.pill); layout.setContentsMargins(15,0,14,0); layout.setSpacing(10)
+        layout.addWidget(self.waveform); layout.addWidget(self.label,1); layout.addWidget(self.key_hint); layout.addWidget(self.state_mark)
+        self.setFixedSize(224,42); area=QApplication.primaryScreen().availableGeometry(); self.move(area.center().x()-112,area.top()+12)
+        self.tray=QSystemTrayIcon(QIcon(str(Path(__file__).resolve().parent / 'nimva.ico')),self)
+        self.tray.setToolTip('Nimva — F8 voice dictation')
+        menu=QMenu()
+        menu.setStyleSheet('''QMenu { background:#171d2c; color:#f1f4ff; border:1px solid #39445e; border-radius:10px; padding:6px; font: 13px Segoe UI; } QMenu::item { padding:8px 22px 8px 28px; border-radius:6px; } QMenu::item:selected { background:#303d60; } QMenu::item:disabled { color:#93a1be; } QMenu::separator { height:1px; background:#39445e; margin:5px 8px; } QMenu::indicator { width:14px; height:14px; }''')
+        title=menu.addAction('Nimva · Voice dictation'); title.setEnabled(False)
+        menu.addSeparator()
+        self.mode_group=QActionGroup(self); self.mode_group.setExclusive(True)
+        self.mode_actions={}
+        for mode,label in [('toggle','Press F8 to start / stop'),('hold','Hold F8 to speak')]:
+            action=menu.addAction(label); action.setCheckable(True); action.setData(mode)
+            action.setChecked(mode==self.mode); self.mode_group.addAction(action); self.mode_actions[mode]=action
+        self.mode_group.triggered.connect(self.change_mode)
+        menu.addSeparator(); menu.addAction('Show indicator',self.show); menu.addAction('Quit',self.quit_app)
+        self.tray.setContextMenu(menu); self.tray.show()
+        self.listener=keyboard.Listener(on_press=self.on_press,on_release=self.on_release); self.listener.start()
+        threading.Thread(target=self.load_model,daemon=True).start()
+    def load_model(self):
+        try:
+            files=[MODEL/'encoder.int8.onnx',MODEL/'decoder.int8.onnx',MODEL/'joiner.int8.onnx',MODEL/'tokens.txt']
+            if not all(p.is_file() for p in files): raise RuntimeError('Speech model not found. Run Download-Model.bat and restart the app.')
+            self.model=sherpa_onnx.OfflineRecognizer.from_transducer(encoder=str(files[0]),decoder=str(files[1]),joiner=str(files[2]),tokens=str(files[3]),num_threads=max(1,min(4,os.cpu_count() or 2)),sample_rate=RATE,feature_dim=80,model_type='nemo_transducer',provider='cpu')
+            self.busy=False; self.events.status.emit(self.ready_text())
+        except Exception as e: self.events.status.emit('●   Setup needed'); self.events.error.emit(str(e))
+    def on_press(self,key):
+        if key != keyboard.Key.f8: return
+        with self.lock:
+            if self.pressed: return
+            self.pressed=True
+        self.events.start.emit()
+    def on_release(self,key):
+        if key != keyboard.Key.f8: return
+        with self.lock:
+            if not self.pressed: return
+            self.pressed=False
+        self.events.stop.emit()
+    def ready_text(self):
+        return 'F8  ·  Press to speak' if self.mode=='toggle' else 'F8  ·  Hold to speak'
+    def hotkey_pressed(self):
+        if self.mode == 'toggle' and self.recording:
+            self.finish()
+        else:
+            self.begin()
+    def hotkey_released(self):
+        if self.mode == 'hold':
+            self.finish()
+    def change_mode(self, action):
+        if self.recording or self.busy:
+            self.mode_actions[self.mode].setChecked(True)
+            self.show_error('Finish the current recording before changing modes.')
+            return
+        self.mode=action.data()
+        self.settings.setValue('mode',self.mode)
+        self.show_status(self.ready_text())
+    def begin(self):
+        if self.busy or self.recording: return
+        stream = None
+        try:
+            self.frames = []
+            self.audio_overflow = False
+            # Many Windows devices accept only their native rate, commonly 48 kHz.
+            # Prefer 16 kHz, but use and resample the device rate when necessary.
+            try:
+                sd.check_input_settings(samplerate=RATE, channels=1, dtype='float32')
+                self.capture_rate = RATE
+            except (sd.PortAudioError, ValueError):
+                self.capture_rate = int(round(sd.query_devices(kind='input')['default_samplerate']))
+                sd.check_input_settings(samplerate=self.capture_rate, channels=1, dtype='float32')
+            def callback(indata, frames, timing, status):
+                if status.input_overflow:
+                    self.audio_overflow = True
+                self.frames.append(indata.copy())
+            stream=sd.InputStream(samplerate=self.capture_rate,channels=1,dtype='float32',callback=callback)
+            stream.start()
+            self.stream = stream
+            self.capture_target = windows_input.foreground_window()
+            self.recording=True; self.events.status.emit('●  Listening · F8 to stop' if self.mode=='toggle' else '●  Listening · release F8')
+        except Exception as e:
+            if stream is not None:
+                try: stream.close()
+                except Exception: pass
+            self.events.status.emit('●   Microphone unavailable')
+            self.events.error.emit('Microphone error: '+str(e))
+    def finish(self):
+        if not self.recording: return
+        self.recording=False; self.busy=True
+        try:
+            self.stream.stop()
+        except Exception as e:
+            self.busy=False; self.events.status.emit('●   Recording failed'); self.events.error.emit('Microphone error: '+str(e)); return
+        finally:
+            try: self.stream.close()
+            except Exception: pass
+        frames=self.frames; self.frames=[]; self.events.status.emit('Transcribing…')
+        threading.Thread(target=self.transcribe,args=(frames,self.capture_rate,self.audio_overflow,self.capture_target),daemon=True).start()
+    def transcribe(self,frames,capture_rate=RATE,overflow=False,target=None):
+        queued = False
+        try:
+            if not frames: raise RuntimeError('No microphone audio was captured.')
+            audio=np.concatenate(frames).reshape(-1)
+            if len(audio)<capture_rate//5: self.events.status.emit(self.ready_text()); return
+            if overflow: raise RuntimeError('Audio input overflowed; please try again.')
+            if capture_rate != RATE:
+                from math import gcd
+                from scipy.signal import resample_poly
+                divisor = gcd(capture_rate, RATE)
+                audio = resample_poly(audio, RATE // divisor, capture_rate // divisor).astype(np.float32, copy=False)
+            stream=self.model.create_stream(); stream.accept_waveform(RATE,audio); self.model.decode_stream(stream)
+            result=stream.result.text.strip()
+            if result:
+                queued = True
+                self.events.paste.emit(result,target)
+            else: self.events.status.emit('●   No speech detected')
+        except Exception as e:
+            self.events.status.emit('●   Transcription failed')
+            self.events.error.emit('Transcription error: '+str(e))
+        finally:
+            if not queued: self.busy=False
+    def paste_text(self,text,target):
+        try:
+            QApplication.clipboard().setText(text)
+            sent, reason = windows_input.send_paste(target)
+            if sent:
+                self.events.status.emit('✓   Paste sent')
+            else:
+                self.events.status.emit('●   Text copied')
+                self.events.error.emit(reason)
+        except Exception as e: self.events.status.emit('●   Paste failed'); self.events.error.emit('Clipboard or paste error: '+str(e))
+        finally: self.busy=False
+        QTimer.singleShot(1800,self.reset_status)
+    def reset_status(self):
+        if not self.busy and not self.recording:
+            self.show_status(self.ready_text())
+    def show_status(self,s):
+        if s == self.ready_text(): text,state='Ready','ready'
+        elif 'Listening' in s: text,state='Listening','listening'
+        elif 'Transcribing' in s: text,state='Transcribing','transcribing'
+        else: text,state=s.strip(' ●✓'), 'other'
+        self.label.setText(text)
+        self.label.setToolTip(s)
+        self.key_hint.setVisible(state=='ready')
+        self.state_mark.set_state(state)
+    def show_error(self,s):
+        self.tray.showMessage('Nimva',s,QSystemTrayIcon.Warning,10000)
+        if sys.stderr is not None:
+            print(s, file=sys.stderr)
+    def quit_app(self):
+        self.listener.stop()
+        if self.recording:
+            self.stream.stop(); self.stream.close()
+        self.tray.hide(); QApplication.quit()
+
+if __name__=='__main__':
+    app=QApplication(sys.argv); app.setQuitOnLastWindowClosed(False)
+    window=App(); window.show(); sys.exit(app.exec())
