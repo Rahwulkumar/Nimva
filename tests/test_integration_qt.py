@@ -53,7 +53,7 @@ class FlowTest(unittest.TestCase):
         sys.modules['sounddevice'] = self.sd
         sys.modules['pynput'] = types.SimpleNamespace(keyboard=self.keyboard)
         if 'sherpa_onnx' not in sys.modules:
-            try: import sherpa_onnx
+            try: importlib.import_module('sherpa_onnx')
             except ImportError: sys.modules['sherpa_onnx'] = types.ModuleType('sherpa_onnx')
         import app
         self.app = app
@@ -176,6 +176,40 @@ class FlowTest(unittest.TestCase):
     def test_indicator_visibility_follows_recording(self):
         self.window.show_status(self.window.ready_text())
         self.assertFalse(self.window.isVisible())
+
+    def test_brief_listening_notch_leaves_companion_then_restores(self):
+        self.hotkey_press(); self.pump_until(lambda:self.window.recording)
+        self.assertFalse(self.window.compact)
+        self.pump_until(lambda:self.window.compact,timeout=3)
+        self.assertTrue(self.window.isVisible())
+        self.assertTrue(self.window.pill.isHidden())
+        self.assertEqual(self.window.width(),70)
+        self.window.show_status('Transcribing…')
+        self.assertFalse(self.window.compact)
+        self.assertFalse(self.window.pill.isHidden())
+        self.assertEqual(self.window.width(),296)
+        self.hotkey_release(); self.pump_until(lambda:bool(self.injected))
+
+    def test_compact_listening_without_companion_hides_window(self):
+        actions={a.data():a for a in self.window.companion_group.actions()}
+        self.window.change_companion(actions['none'])
+        self.hotkey_press(); self.pump_until(lambda:self.window.recording)
+        self.window.compact_listening()
+        self.assertFalse(self.window.isVisible())
+        self.window.change_companion(actions['capybara'])
+        self.assertTrue(self.window.isVisible())
+        self.hotkey_release(); self.pump_until(lambda:bool(self.injected))
+        self.window.settings.remove('companion')
+
+    def test_errors_show_oops_with_reason(self):
+        for original,display in [('●   No speech detected','Oops! No speech'),
+                                 ('●   Recording too short','Oops! Too short'),
+                                 ('●   Transcription failed','Oops! Try again')]:
+            self.window.show_status(original)
+            self.assertEqual(self.window.label.text(),display)
+            self.assertEqual(self.window.label.toolTip(),original)
+            self.assertEqual(self.window.companion.state,'error')
+            self.assertTrue(self.window.isVisible())
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)
         self.assertTrue(self.window.isVisible())
         self.window.show_status('Transcribing…')
@@ -223,7 +257,7 @@ class FlowTest(unittest.TestCase):
         with mock.patch.object(self.app.QApplication, 'clipboard', side_effect=RuntimeError('clipboard unavailable')):
             self.window.paste_text('text', 123)
         self.assertFalse(self.window.busy)
-        self.assertIn('Paste failed', self.window.label.text())
+        self.assertIn('Oops', self.window.label.text())
 
     @unittest.skipUnless(os.getenv('TENERIFE_TEST_MODEL'), 'Set TENERIFE_TEST_MODEL for real speech inference')
     def test_real_model_through_full_controller(self):

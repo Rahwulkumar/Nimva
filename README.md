@@ -20,7 +20,7 @@ You need Windows, a microphone and [64-bit Python 3.11](https://www.python.org/d
 3. Run **`Start.bat`**. Wait for the Nimva notification to say **Ready**.
 4. Click a text field, press **F8**, speak, then press **F8** again. The text will be transcribed and pasted.
 
-The notch appears at the top while recording and transcribing, then hides when idle. Right-click the app icon in the system tray to switch recording modes, choose **Companion**, or quit. Choose **None** to hide the companion.
+The notch briefly says **Listening**, then leaves just your companion visible while you speak. It reappears while transcribing or if something goes wrong, then hides when idle. Right-click the app icon in the system tray to switch recording modes, choose **Companion**, or quit. Choose **None** to hide the companion.
 
 ### Desktop shortcut
 

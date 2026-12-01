@@ -1,4 +1,4 @@
-import os, sys, threading, time, ctypes, math
+import os, sys, threading, math
 from pathlib import Path
 import numpy as np
 import sounddevice as sd
@@ -6,7 +6,7 @@ import sherpa_onnx
 import windows_input
 from pynput import keyboard
 from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSettings, QRectF
-from PySide6.QtWidgets import QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QFrame, QSizePolicy, QSystemTrayIcon, QMenu
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QHBoxLayout, QFrame, QSizePolicy, QSystemTrayIcon, QMenu
 from PySide6.QtGui import QActionGroup, QIcon, QPainter, QColor, QPen, QPixmap
 
 ROOT = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'TenerifeWindows'
@@ -69,7 +69,7 @@ class CompanionWidget(QWidget):
         else: self.timer.stop()
         self.update()
     def set_state(self,state):
-        state=state if state in ('ready','listening','transcribing') else 'ready'
+        state=state if state in ('ready','listening','transcribing','error') else 'ready'
         if state!=self.state: self.state=state; self.phase=0
         if state!='listening': self.level=0.0
         self.update()
@@ -77,8 +77,9 @@ class CompanionWidget(QWidget):
         if self.state=='listening': self.level=max(0.0,min(1.0,float(level)*8.0)); self.update()
     def animation_frame(self):
         if self.state=='listening': return 2 if self.choice!='capybara' and self.level>0.2 else 1
+        if self.state=='error': return 1
         sequences={'ready':(0,0,3,0), 'transcribing':(3,3,0,3)}
-        ticks={'ready':24, 'listening':10, 'transcribing':17}
+        ticks={'ready':24, 'transcribing':17}
         return sequences[self.state][(self.phase//ticks[self.state])%4]
     def paintEvent(self,event):
         if self.choice=='none' or not self.animals.get(self.choice): return
@@ -86,6 +87,7 @@ class CompanionWidget(QWidget):
         t=self.phase*0.08
         if self.state=='listening': bob=(0.7+2.2*self.level)*abs(math.sin(t*4.2)); tilt=(1.0+3.0*self.level)*math.sin(t*4.2)
         elif self.state=='transcribing': bob=0.8*math.sin(t*2); tilt=4.0*math.sin(t*2)
+        elif self.state=='error': bob=0; tilt=3.0*math.sin(t*3)
         else: bob=0.8*math.sin(t*1.6); tilt=0.8*math.sin(t*1.6)
         sprite=self.animals[self.choice][self.animation_frame()]
         painter.translate(35,70-bob); painter.rotate(tilt)
@@ -111,6 +113,8 @@ class App(QWidget):
         self.events.error.connect(self.show_error); self.events.start.connect(self.hotkey_pressed); self.events.stop.connect(self.hotkey_released)
         self.events.level.connect(self.companion_level)
         self.lock=threading.Lock(); self.pressed=False; self.recording=False; self.busy=True; self.frames=[]; self.model=None
+        self.compact=False
+        self.listening_timer=QTimer(self); self.listening_timer.setSingleShot(True); self.listening_timer.timeout.connect(self.compact_listening)
         self.settings=QSettings('Nimva', 'Voice')
         self.ready_announced=False
         self.mode=self.settings.value('mode', 'toggle')
@@ -192,11 +196,23 @@ class App(QWidget):
         self.settings.setValue('mode',self.mode)
         self.show_status(self.ready_text())
     def change_companion(self,action):
-        center=self.x()+self.width()//2
         self.companion.set_choice(action.data())
-        width,height=(224,42) if self.companion.choice=='none' else (296,74)
-        self.setFixedSize(width,height); self.move(center-width//2,self.y())
+        self.resize_indicator()
+        if self.compact and self.recording:
+            if self.companion.choice=='none': self.hide()
+            else: self.show()
         self.settings.setValue('companion',self.companion.choice)
+    def resize_indicator(self):
+        center=self.x()+self.width()//2
+        self.pill.setVisible(not self.compact)
+        if self.compact: width,height=70,74
+        elif self.companion.choice=='none': width,height=224,42
+        else: width,height=296,74
+        self.setFixedSize(width,height); self.move(center-width//2,self.y())
+    def compact_listening(self):
+        if not self.recording or self.companion.state!='listening': return
+        self.compact=True; self.resize_indicator()
+        if self.companion.choice=='none': self.hide()
     def companion_level(self,level):
         if self.recording: self.companion.set_level(level)
     def show_indicator(self):
@@ -220,7 +236,7 @@ class App(QWidget):
             except (sd.PortAudioError, ValueError):
                 self.capture_rate = int(round(sd.query_devices(kind='input')['default_samplerate']))
                 sd.check_input_settings(samplerate=self.capture_rate, channels=1, dtype='float32')
-            def callback(indata, frames, timing, status):
+            def callback(indata, _frame_count, _timing, status):
                 if status.input_overflow:
                     self.audio_overflow = True
                 self.frames.append(indata.copy())
@@ -256,7 +272,7 @@ class App(QWidget):
         try:
             if not frames: raise RuntimeError('No microphone audio was captured.')
             audio=np.concatenate(frames).reshape(-1)
-            if len(audio)<capture_rate//5: self.events.status.emit(self.ready_text()); return
+            if len(audio)<capture_rate//5: self.events.status.emit('●   Recording too short'); return
             if overflow: raise RuntimeError('Audio input overflowed; please try again.')
             if capture_rate != RATE:
                 from math import gcd
@@ -293,12 +309,18 @@ class App(QWidget):
         if s == self.ready_text(): text,state='Ready','ready'
         elif 'Listening' in s: text,state='Listening','listening'
         elif 'Transcribing' in s: text,state='Transcribing','transcribing'
+        elif 'No speech detected' in s: text,state='Oops! No speech','error'
+        elif 'Recording too short' in s: text,state='Oops! Too short','error'
+        elif any(reason in s for reason in ('failed','unavailable','Setup needed')): text,state='Oops! Try again','error'
         else: text,state=s.strip(' ●✓'), 'other'
         self.label.setText(text)
         self.label.setToolTip(s)
         self.key_hint.setVisible(state=='ready')
         self.state_mark.set_state(state)
         self.companion.set_state(state)
+        self.listening_timer.stop()
+        if self.compact: self.compact=False; self.resize_indicator()
+        if state=='listening': self.listening_timer.start(1500)
         if state in ('listening','transcribing'): self.show()
         elif state=='ready':
             self.hide()
@@ -307,7 +329,7 @@ class App(QWidget):
                 self.tray.showMessage('Nimva','Ready. Press F8 to start dictating.',QSystemTrayIcon.Information,3000)
         else:
             self.show()
-            QTimer.singleShot(1800,self.hide_when_idle)
+            QTimer.singleShot(3000 if state=='error' else 1800,self.hide_when_idle)
     def show_error(self,s):
         self.tray.showMessage('Nimva',s,QSystemTrayIcon.Warning,10000)
         if sys.stderr is not None:
