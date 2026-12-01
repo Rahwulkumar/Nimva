@@ -177,25 +177,28 @@ class FlowTest(unittest.TestCase):
         self.window.show_status(self.window.ready_text())
         self.assertFalse(self.window.isVisible())
 
-    def test_brief_listening_notch_leaves_companion_then_restores(self):
+    def test_brief_listening_notch_shrinks_then_restores(self):
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)
         self.assertFalse(self.window.compact)
         self.pump_until(lambda:self.window.compact,timeout=3)
         self.assertTrue(self.window.isVisible())
-        self.assertTrue(self.window.pill.isHidden())
-        self.assertEqual(self.window.width(),70)
+        self.assertFalse(self.window.pill.isHidden())
+        self.assertTrue(self.window.label.isHidden())
+        self.assertEqual(self.window.pill.width(),72)
+        self.assertEqual(self.window.width(),144)
         self.window.show_status('Transcribing…')
         self.assertFalse(self.window.compact)
         self.assertFalse(self.window.pill.isHidden())
         self.assertEqual(self.window.width(),296)
         self.hotkey_release(); self.pump_until(lambda:bool(self.injected))
 
-    def test_compact_listening_without_companion_hides_window(self):
+    def test_compact_listening_without_companion_shows_tiny_notch(self):
         actions={a.data():a for a in self.window.companion_group.actions()}
         self.window.change_companion(actions['none'])
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)
         self.window.compact_listening()
-        self.assertFalse(self.window.isVisible())
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.window.width(),72)
         self.window.change_companion(actions['capybara'])
         self.assertTrue(self.window.isVisible())
         self.hotkey_release(); self.pump_until(lambda:bool(self.injected))

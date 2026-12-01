@@ -133,8 +133,8 @@ class App(QWidget):
         self.companion=CompanionWidget(self,self.settings.value('companion','capybara'))
         outer=QHBoxLayout(self); outer.setContentsMargins(0,0,0,0); outer.setSpacing(2)
         outer.addWidget(self.companion,0,Qt.AlignTop); outer.addWidget(self.pill,0,Qt.AlignTop)
-        layout=QHBoxLayout(self.pill); layout.setContentsMargins(15,0,14,0); layout.setSpacing(10)
-        layout.addWidget(self.waveform); layout.addWidget(self.label,1); layout.addWidget(self.key_hint); layout.addWidget(self.state_mark)
+        self.pill_layout=QHBoxLayout(self.pill); self.pill_layout.setContentsMargins(15,0,14,0); self.pill_layout.setSpacing(10)
+        self.pill_layout.addWidget(self.waveform); self.pill_layout.addWidget(self.label,1); self.pill_layout.addWidget(self.key_hint); self.pill_layout.addWidget(self.state_mark)
         width,height=(224,42) if self.companion.choice=='none' else (296,74)
         self.setFixedSize(width,height); area=QApplication.primaryScreen().availableGeometry(); self.move(area.center().x()-width//2,area.top())
         self.tray=QSystemTrayIcon(QIcon(str(Path(__file__).resolve().parent / 'nimva.ico')),self)
@@ -198,21 +198,20 @@ class App(QWidget):
     def change_companion(self,action):
         self.companion.set_choice(action.data())
         self.resize_indicator()
-        if self.compact and self.recording:
-            if self.companion.choice=='none': self.hide()
-            else: self.show()
         self.settings.setValue('companion',self.companion.choice)
     def resize_indicator(self):
         center=self.x()+self.width()//2
-        self.pill.setVisible(not self.compact)
-        if self.compact: width,height=70,74
+        self.label.setVisible(not self.compact)
+        self.pill.setFixedSize(*( (72,32) if self.compact else (224,42) ))
+        self.pill_layout.setContentsMargins(*( (8,0,8,0) if self.compact else (15,0,14,0) ))
+        self.pill_layout.setSpacing(5 if self.compact else 10)
+        if self.compact: width,height=(72,32) if self.companion.choice=='none' else (144,74)
         elif self.companion.choice=='none': width,height=224,42
         else: width,height=296,74
         self.setFixedSize(width,height); self.move(center-width//2,self.y())
     def compact_listening(self):
         if not self.recording or self.companion.state!='listening': return
         self.compact=True; self.resize_indicator()
-        if self.companion.choice=='none': self.hide()
     def companion_level(self,level):
         if self.recording: self.companion.set_level(level)
     def show_indicator(self):
