@@ -152,11 +152,37 @@ class FlowTest(unittest.TestCase):
         companion.set_state('listening')
         self.assertEqual(companion.animation_frame(),1)
         for _ in range(10): companion.tick()
-        self.assertEqual(companion.animation_frame(),2)
+        self.assertEqual(companion.animation_frame(),1)
         companion.set_state('transcribing')
         self.assertEqual(companion.animation_frame(),3)
         companion.set_state('ready')
         self.assertEqual(companion.animation_frame(),0)
+
+    def test_animals_listen_and_react_to_recorded_audio(self):
+        actions={action.data():action for action in self.window.companion_group.actions()}
+        for name in ('cat','corgi'):
+            self.window.change_companion(actions[name])
+            self.assertEqual(len(self.window.companion.animals[name]),4)
+            self.assertTrue(all(not frame.isNull() for frame in self.window.companion.animals[name]))
+        self.window.change_companion(actions['cat'])
+        self.hotkey_press(); self.pump_until(lambda:self.window.recording)
+        for _ in range(4):
+            self.streams[0].callback(np.full((512,1),.2,dtype=np.float32),512,None,types.SimpleNamespace(input_overflow=False))
+        self.pump_until(lambda:self.window.companion.level>.2)
+        self.assertEqual(self.window.companion.animation_frame(),2)
+        self.hotkey_release(); self.pump_until(lambda:bool(self.injected))
+        self.window.settings.remove('companion')
+
+    def test_indicator_visibility_follows_recording(self):
+        self.window.show_status(self.window.ready_text())
+        self.assertFalse(self.window.isVisible())
+        self.hotkey_press(); self.pump_until(lambda:self.window.recording)
+        self.assertTrue(self.window.isVisible())
+        self.window.show_status('Transcribing…')
+        self.assertTrue(self.window.isVisible())
+        self.hotkey_release(); self.pump_until(lambda:bool(self.injected))
+        self.window.show_status(self.window.ready_text())
+        self.assertFalse(self.window.isVisible())
 
     def test_companion_reflects_recording_and_transcription_states(self):
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)
