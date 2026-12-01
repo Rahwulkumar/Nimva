@@ -175,7 +175,34 @@ class FlowTest(unittest.TestCase):
 
     def test_indicator_visibility_follows_recording(self):
         self.window.show_status(self.window.ready_text())
-        self.assertFalse(self.window.isVisible())
+        self.assertTrue(self.window.isVisible())
+        self.pump_until(lambda:self.window.compact,timeout=3)
+
+    def test_notch_controls_start_stop_and_change_settings(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt
+        self.window.show_status(self.window.ready_text())
+        self.pump_until(lambda:self.window.compact,timeout=3)
+        QTest.mouseClick(self.window.pill,Qt.LeftButton)
+        self.assertTrue(self.window.controls_open)
+        self.assertFalse(self.window.drawer.isHidden())
+        self.assertEqual(self.window.speak_button.text(),'Start speaking')
+        self.window.mode_combo.setCurrentIndex(self.window.mode_combo.findData('toggle'))
+        self.assertEqual(self.window.mode,'toggle')
+        self.window.mode_combo.setCurrentIndex(self.window.mode_combo.findData('hold'))
+        self.assertEqual(self.window.mode,'hold')
+        self.window.animal_combo.setCurrentIndex(self.window.animal_combo.findData('cat'))
+        self.assertEqual(self.window.companion.choice,'cat')
+        QTest.mouseClick(self.window.speak_button,Qt.LeftButton)
+        self.pump_until(lambda:self.window.recording)
+        self.assertFalse(self.window.controls_open)
+        self.assertEqual(self.window.capture_target,123)
+        QTest.mouseClick(self.window.pill,Qt.LeftButton)
+        self.assertEqual(self.window.speak_button.text(),'Stop recording')
+        QTest.mouseClick(self.window.speak_button,Qt.LeftButton)
+        self.pump_until(lambda:bool(self.injected))
+        self.assertEqual(self.qapp.clipboard().text(),'testing full flow')
+        self.window.settings.remove('mode'); self.window.settings.remove('companion')
 
     def test_brief_listening_notch_shrinks_then_restores(self):
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)
@@ -196,7 +223,7 @@ class FlowTest(unittest.TestCase):
         actions={a.data():a for a in self.window.companion_group.actions()}
         self.window.change_companion(actions['none'])
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)
-        self.window.compact_listening()
+        self.window.compact_indicator()
         self.assertTrue(self.window.isVisible())
         self.assertEqual(self.window.width(),72)
         self.window.change_companion(actions['capybara'])
@@ -219,7 +246,7 @@ class FlowTest(unittest.TestCase):
         self.assertTrue(self.window.isVisible())
         self.hotkey_release(); self.pump_until(lambda:bool(self.injected))
         self.window.show_status(self.window.ready_text())
-        self.assertFalse(self.window.isVisible())
+        self.assertTrue(self.window.isVisible())
 
     def test_companion_reflects_recording_and_transcription_states(self):
         self.hotkey_press(); self.pump_until(lambda:self.window.recording)

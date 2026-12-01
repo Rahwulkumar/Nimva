@@ -5,13 +5,23 @@ import sounddevice as sd
 import sherpa_onnx
 import windows_input
 from pynput import keyboard
-from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSettings, QRectF
-from PySide6.QtWidgets import QApplication, QWidget, QLabel, QHBoxLayout, QFrame, QSizePolicy, QSystemTrayIcon, QMenu
+from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSettings, QRectF, QSignalBlocker
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QPushButton, QComboBox, QFrame, QSizePolicy, QSystemTrayIcon, QMenu
 from PySide6.QtGui import QActionGroup, QIcon, QPainter, QColor, QPen, QPixmap
 
 ROOT = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'TenerifeWindows'
 MODEL = ROOT / 'sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8'
 RATE = 16000
+
+class ClickFrame(QFrame):
+    clicked = Signal()
+    def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton: event.accept()
+        else: super().mousePressEvent(event)
+    def mouseReleaseEvent(self,event):
+        if event.button()==Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
 class Waveform(QWidget):
     """A decorative mark; it does not represent microphone volume."""
@@ -113,8 +123,8 @@ class App(QWidget):
         self.events.error.connect(self.show_error); self.events.start.connect(self.hotkey_pressed); self.events.stop.connect(self.hotkey_released)
         self.events.level.connect(self.companion_level)
         self.lock=threading.Lock(); self.pressed=False; self.recording=False; self.busy=True; self.frames=[]; self.model=None
-        self.compact=False
-        self.listening_timer=QTimer(self); self.listening_timer.setSingleShot(True); self.listening_timer.timeout.connect(self.compact_listening)
+        self.compact=False; self.controls_open=False
+        self.compact_timer=QTimer(self); self.compact_timer.setSingleShot(True); self.compact_timer.timeout.connect(self.compact_indicator)
         self.settings=QSettings('Nimva', 'Voice')
         self.ready_announced=False
         self.mode=self.settings.value('mode', 'toggle')
@@ -122,19 +132,33 @@ class App(QWidget):
         self.setWindowTitle('Nimva')
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_ShowWithoutActivating); self.setAttribute(Qt.WA_TranslucentBackground)
-        self.pill=QFrame(self); self.pill.setObjectName('dictationPill')
+        self.pill=ClickFrame(self); self.pill.setObjectName('dictationPill'); self.pill.clicked.connect(self.toggle_controls); self.pill.setToolTip('Click to open controls')
         self.pill.setStyleSheet("""QFrame#dictationPill { background:#171717; border:1px solid #333333; border-top:0; border-top-left-radius:0px; border-top-right-radius:0px; border-bottom-left-radius:18px; border-bottom-right-radius:18px; }""")
         self.waveform=Waveform()
         self.label=QLabel('Starting…'); self.label.setMinimumWidth(0); self.label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred); self.label.setStyleSheet('color:#f2eade;background:transparent;border:none;font: 600 13px Segoe UI;')
         self.key_hint=QLabel('F8'); self.key_hint.setAlignment(Qt.AlignCenter)
         self.key_hint.setFixedSize(28,24); self.key_hint.setStyleSheet('background:#353535;color:#f2eade;border:0;border-radius:7px;font: 600 11px Segoe UI;')
         self.state_mark=StateMark(); self.state_mark.set_state('ready')
+        self.chevron=QLabel('⌄'); self.chevron.setAlignment(Qt.AlignCenter); self.chevron.setFixedWidth(12); self.chevron.setStyleSheet('color:#b8afa3;background:transparent;border:none;font: 600 14px Segoe UI;'); self.chevron.hide()
         self.pill.setFixedSize(224,42)
         self.companion=CompanionWidget(self,self.settings.value('companion','capybara'))
         outer=QHBoxLayout(self); outer.setContentsMargins(0,0,0,0); outer.setSpacing(2)
-        outer.addWidget(self.companion,0,Qt.AlignTop); outer.addWidget(self.pill,0,Qt.AlignTop)
+        outer.addWidget(self.companion,0,Qt.AlignTop)
+        self.column=QVBoxLayout(); self.column.setContentsMargins(0,0,0,0); self.column.setSpacing(3)
+        outer.addLayout(self.column); self.column.addWidget(self.pill,0,Qt.AlignTop)
         self.pill_layout=QHBoxLayout(self.pill); self.pill_layout.setContentsMargins(15,0,14,0); self.pill_layout.setSpacing(10)
-        self.pill_layout.addWidget(self.waveform); self.pill_layout.addWidget(self.label,1); self.pill_layout.addWidget(self.key_hint); self.pill_layout.addWidget(self.state_mark)
+        self.pill_layout.addWidget(self.waveform); self.pill_layout.addWidget(self.label,1); self.pill_layout.addWidget(self.key_hint); self.pill_layout.addWidget(self.state_mark); self.pill_layout.addWidget(self.chevron)
+        for child in (self.waveform,self.label,self.key_hint,self.state_mark,self.chevron): child.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.drawer=QFrame(self); self.drawer.setObjectName('controls'); self.drawer.setFixedSize(224,112)
+        self.drawer.setStyleSheet('''QFrame#controls { background:#1c1c1c; border:1px solid #393939; border-radius:14px; } QPushButton, QComboBox { background:#292929; color:#f2eade; border:0; border-radius:8px; padding:0 12px; font: 600 12px Segoe UI; } QPushButton { text-align:left; } QPushButton:hover, QComboBox:hover { background:#3a3a3a; } QPushButton:disabled, QComboBox:disabled { color:#777777; } QComboBox QAbstractItemView { background:#292929; color:#f2eade; selection-background-color:#494949; }''')
+        controls=QVBoxLayout(self.drawer); controls.setContentsMargins(8,7,8,7); controls.setSpacing(4)
+        self.speak_button=QPushButton(); self.mode_combo=QComboBox(); self.animal_combo=QComboBox()
+        self.mode_combo.addItem('F8: Press to start / stop','toggle'); self.mode_combo.addItem('F8: Hold to speak','hold')
+        for choice,label in [('capybara','Capybara'),('cat','Cat'),('corgi','Corgi'),('none','No animal')]: self.animal_combo.addItem('Animal: '+label,choice)
+        for button in (self.speak_button,self.mode_combo,self.animal_combo):
+            button.setFixedHeight(29); button.setFocusPolicy(Qt.NoFocus); controls.addWidget(button)
+        self.speak_button.clicked.connect(self.speak_from_notch); self.mode_combo.currentIndexChanged.connect(self.select_mode); self.animal_combo.currentIndexChanged.connect(self.select_companion)
+        self.column.addWidget(self.drawer,0,Qt.AlignTop); self.drawer.hide(); self.refresh_controls()
         width,height=(224,42) if self.companion.choice=='none' else (296,74)
         self.setFixedSize(width,height); area=QApplication.primaryScreen().availableGeometry(); self.move(area.center().x()-width//2,area.top())
         self.tray=QSystemTrayIcon(QIcon(str(Path(__file__).resolve().parent / 'nimva.ico')),self)
@@ -193,32 +217,63 @@ class App(QWidget):
             self.show_error('Finish the current recording before changing modes.')
             return
         self.mode=action.data()
+        self.mode_actions[self.mode].setChecked(True)
         self.settings.setValue('mode',self.mode)
+        self.refresh_controls()
         self.show_status(self.ready_text())
     def change_companion(self,action):
         self.companion.set_choice(action.data())
+        action.setChecked(True)
         self.resize_indicator()
         self.settings.setValue('companion',self.companion.choice)
+        self.refresh_controls()
+    def refresh_controls(self):
+        self.speak_button.setText('Stop recording' if self.recording else 'Start speaking')
+        self.speak_button.setEnabled(self.recording or not self.busy)
+        self.mode_combo.setEnabled(not self.recording and not self.busy)
+        with QSignalBlocker(self.mode_combo): self.mode_combo.setCurrentIndex(self.mode_combo.findData(self.mode))
+        with QSignalBlocker(self.animal_combo): self.animal_combo.setCurrentIndex(self.animal_combo.findData(self.companion.choice))
+    def toggle_controls(self):
+        self.controls_open=not self.controls_open
+        self.compact_timer.stop(); self.compact=not self.controls_open
+        self.drawer.setVisible(self.controls_open)
+        self.refresh_controls(); self.resize_indicator(); self.show()
+    def speak_from_notch(self):
+        if self.controls_open: self.toggle_controls()
+        if self.recording: self.finish()
+        elif not self.busy: self.begin()
+    def select_mode(self,index):
+        choice=self.mode_combo.itemData(index)
+        if choice in self.mode_actions: self.change_mode(self.mode_actions[choice])
+    def select_companion(self,index):
+        choice=self.animal_combo.itemData(index)
+        if choice not in self.companion.CHOICES: return
+        action=next(a for a in self.companion_group.actions() if a.data()==choice)
+        self.change_companion(action)
     def resize_indicator(self):
         center=self.x()+self.width()//2
         self.label.setVisible(not self.compact)
+        self.key_hint.setVisible(not self.compact and self.companion.state=='ready')
+        self.chevron.setVisible(self.compact and self.companion.state not in ('listening','transcribing'))
         self.pill.setFixedSize(*( (72,32) if self.compact else (224,42) ))
         self.pill_layout.setContentsMargins(*( (8,0,8,0) if self.compact else (15,0,14,0) ))
         self.pill_layout.setSpacing(5 if self.compact else 10)
         if self.compact: width,height=(72,32) if self.companion.choice=='none' else (144,74)
         elif self.companion.choice=='none': width,height=224,42
         else: width,height=296,74
+        if self.controls_open: height=157
         self.setFixedSize(width,height); self.move(center-width//2,self.y())
-    def compact_listening(self):
-        if not self.recording or self.companion.state!='listening': return
+    def compact_indicator(self):
+        if self.controls_open or self.companion.state not in ('ready','listening'): return
         self.compact=True; self.resize_indicator()
     def companion_level(self,level):
         if self.recording: self.companion.set_level(level)
     def show_indicator(self):
+        if not self.controls_open: self.toggle_controls()
         self.show()
-        QTimer.singleShot(2500,self.hide_when_idle)
-    def hide_when_idle(self):
-        if not self.recording and self.companion.state!='transcribing': self.hide()
+    def compact_when_idle(self):
+        if not self.recording and self.companion.state!='transcribing' and not self.controls_open:
+            self.compact=True; self.resize_indicator()
     
     def begin(self):
         if self.busy or self.recording: return
@@ -317,18 +372,21 @@ class App(QWidget):
         self.key_hint.setVisible(state=='ready')
         self.state_mark.set_state(state)
         self.companion.set_state(state)
-        self.listening_timer.stop()
+        self.refresh_controls()
+        self.compact_timer.stop()
+        if state=='listening' and self.controls_open:
+            self.controls_open=False; self.drawer.hide(); self.resize_indicator()
         if self.compact: self.compact=False; self.resize_indicator()
-        if state=='listening': self.listening_timer.start(1500)
+        if state in ('ready','listening') and not self.controls_open: self.compact_timer.start(1500)
         if state in ('listening','transcribing'): self.show()
         elif state=='ready':
-            self.hide()
+            self.show()
             if not self.ready_announced:
                 self.ready_announced=True
                 self.tray.showMessage('Nimva','Ready. Press F8 to start dictating.',QSystemTrayIcon.Information,3000)
         else:
             self.show()
-            QTimer.singleShot(3000 if state=='error' else 1800,self.hide_when_idle)
+            QTimer.singleShot(3000 if state=='error' else 1800,self.compact_when_idle)
     def show_error(self,s):
         self.tray.showMessage('Nimva',s,QSystemTrayIcon.Warning,10000)
         if sys.stderr is not None:
@@ -341,4 +399,4 @@ class App(QWidget):
 
 if __name__=='__main__':
     app=QApplication(sys.argv); app.setQuitOnLastWindowClosed(False)
-    window=App(); sys.exit(app.exec())
+    window=App(); window.show(); sys.exit(app.exec())
